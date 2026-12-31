@@ -13,9 +13,13 @@ services:
         sync: false
       - key: BASE_URL
         sync: false
+      - key: PROXY_URL
+        sync: false
       - key: MAX_FILE_SIZE_MB
         value: "1950"
       - key: FILE_TTL_SECONDS
         value: "1800"
-      - key: YOUTUBE_COOKIES
-        sync: false
+      - key: RATE_LIMIT_MAX_REQUESTS
+        value: "5"
+      - key: RATE_LIMIT_WINDOW_SECONDS
+        value: "3600"
