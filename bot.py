@@ -2,11 +2,13 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import shutil
 import time
 import uuid
+from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 import yt_dlp
@@ -34,6 +36,28 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BASE_URL = os.getenv("BASE_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
+
+# Access Control: comma-separated Telegram numeric user IDs, e.g. "123456789,987654321"
+def parse_allowed_users(raw: str) -> Set[int]:
+    ids: Set[int] = set()
+    for part in (raw or "").split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if cleaned.isdigit():
+            ids.add(int(cleaned))
+        else:
+            logger.warning("Ignoring invalid user ID in ALLOWED_USERS: %r", cleaned)
+    return ids
+
+
+ALLOWED_USERS: Set[int] = parse_allowed_users(os.getenv("ALLOWED_USERS", ""))
+
+# Rate Limiting Config
+RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "5"))
+RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "3600"))
+MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))
+LINK_COOLDOWN_SECONDS = int(os.getenv("LINK_COOLDOWN_SECONDS", "5"))
 
 # Telegram MTProto upload limit is ~2000 MB
 TELEGRAM_MAX_BYTES = 2000 * 1024 * 1024
@@ -69,10 +93,77 @@ QUALITIES: List[Tuple[str, int]] = [
 # In-memory registries
 PENDING_REQUESTS: Dict[str, Dict[str, Any]] = {}
 FILE_REGISTRY: Dict[str, Dict[str, Any]] = {}
+USER_DOWNLOAD_TIMESTAMPS: Dict[int, Deque[float]] = defaultdict(deque)
+USER_ACTIVE_JOBS: Dict[int, int] = defaultdict(int)
+USER_LAST_LINK_TIME: Dict[int, float] = {}
 BOT_USERNAME: str = ""
 
 
-# --- Helpers ---
+# --- Access Control & Rate Limiting Helpers ---
+def is_authorized(user_id: Optional[int]) -> bool:
+    if user_id is None or not ALLOWED_USERS:
+        return False
+    return user_id in ALLOWED_USERS
+
+
+def unauthorized_message(user_id: Optional[int]) -> str:
+    id_line = f"\nYour Telegram User ID: `{user_id}`" if user_id is not None else ""
+    return (
+        "⛔ **Access Denied**\n"
+        "This is a private bot. Only approved user IDs listed in `ALLOWED_USERS` can use it."
+        f"{id_line}"
+    )
+
+
+def format_wait_time(seconds: int) -> str:
+    seconds = max(1, seconds)
+    mins, secs = divmod(seconds, 60)
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def check_link_cooldown(user_id: int) -> Optional[int]:
+    now = time.monotonic()
+    last = USER_LAST_LINK_TIME.get(user_id, 0.0)
+    elapsed = now - last
+    if elapsed < LINK_COOLDOWN_SECONDS:
+        return int(LINK_COOLDOWN_SECONDS - elapsed) + 1
+    USER_LAST_LINK_TIME[user_id] = now
+    return None
+
+
+def check_download_rate_limit(user_id: int) -> Tuple[bool, str]:
+    # 1. Check active concurrent downloads
+    if USER_ACTIVE_JOBS[user_id] >= MAX_CONCURRENT_JOBS:
+        return (
+            False,
+            f"You already have {USER_ACTIVE_JOBS[user_id]} active download in progress. "
+            "Wait for it to finish before starting another.",
+        )
+
+    # 2. Check sliding window quota
+    now = time.monotonic()
+    timestamps = USER_DOWNLOAD_TIMESTAMPS[user_id]
+    while timestamps and (now - timestamps[0]) >= RATE_LIMIT_WINDOW_SECONDS:
+        timestamps.popleft()
+
+    if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
+        retry_after = int(RATE_LIMIT_WINDOW_SECONDS - (now - timestamps[0])) + 1
+        return (
+            False,
+            f"Rate limit reached ({RATE_LIMIT_MAX_REQUESTS} downloads per "
+            f"{RATE_LIMIT_WINDOW_SECONDS // 60} min). Try again in `{format_wait_time(retry_after)}`.",
+        )
+
+    return True, ""
+
+
+def record_download_attempt(user_id: int) -> None:
+    USER_DOWNLOAD_TIMESTAMPS[user_id].append(time.monotonic())
+
+
+# --- General Helpers ---
 def extract_youtube_url(text: str) -> Optional[str]:
     match = YOUTUBE_REGEX.search(text or "")
     if not match:
@@ -249,7 +340,22 @@ def download_media_sync(
 
 
 # --- Telegram Handlers ---
+async def id_handler(client: Client, message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    status = "Approved" if is_authorized(user_id) else "Not in ALLOWED_USERS"
+    await message.reply_text(
+        f"🆔 **Your Telegram User ID:** `{user_id}`\n"
+        f"**Access Status:** `{status}`"
+    )
+
+
 async def start_handler(client: Client, message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_authorized(user_id):
+        logger.warning("Blocked unauthorized /start from user_id=%s", user_id)
+        await message.reply_text(unauthorized_message(user_id))
+        return
+
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) == 2 and parts[1].startswith("file_"):
         token = parts[1].removeprefix("file_").strip()
@@ -283,13 +389,21 @@ async def start_handler(client: Client, message: Message) -> None:
         return
 
     await message.reply_text(
-        "👋 **YouTube Downloader Bot**\n\n"
+        "👋 **YouTube Downloader Bot (Private Mode)**\n\n"
         "Send any YouTube link (`youtube.com/watch?v=...`, `youtu.be/...`, `www.youtu.be/...?si=...`, or Shorts) "
-        "to choose **Audio (MP3)** or **Video (144p–4K)**."
+        "to choose **Audio (MP3)** or **Video (144p–4K)**.\n\n"
+        f"⏱️ Limit: `{RATE_LIMIT_MAX_REQUESTS}` downloads per `{RATE_LIMIT_WINDOW_SECONDS // 60}` min "
+        f"(max `{MAX_CONCURRENT_JOBS}` active at once)."
     )
 
 
 async def link_handler(client: Client, message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_authorized(user_id):
+        logger.warning("Blocked unauthorized message from user_id=%s", user_id)
+        await message.reply_text(unauthorized_message(user_id))
+        return
+
     text = message.text or ""
     url = extract_youtube_url(text)
     if not url:
@@ -303,6 +417,14 @@ async def link_handler(client: Client, message: Message) -> None:
             )
         return
 
+    # Short cooldown to prevent metadata lookup spam
+    cooldown_wait = check_link_cooldown(user_id)
+    if cooldown_wait is not None:
+        await message.reply_text(
+            format_error("Rate Limit", f"Please wait {cooldown_wait}s before sending another link.", url)
+        )
+        return
+
     status = await message.reply_text("🔍 **Fetching video details...**")
     try:
         meta = await asyncio.to_thread(fetch_video_metadata, url)
@@ -312,7 +434,7 @@ async def link_handler(client: Client, message: Message) -> None:
         return
 
     req_id = uuid.uuid4().hex[:10]
-    PENDING_REQUESTS[req_id] = {**meta, "created_at": time.time()}
+    PENDING_REQUESTS[req_id] = {**meta, "user_id": user_id, "created_at": time.time()}
 
     keyboard = InlineKeyboardMarkup(
         [
@@ -333,6 +455,12 @@ async def link_handler(client: Client, message: Message) -> None:
 
 
 async def callback_handler(client: Client, query: CallbackQuery) -> None:
+    user_id = query.from_user.id if query.from_user else None
+    if not is_authorized(user_id):
+        logger.warning("Blocked unauthorized callback from user_id=%s", user_id)
+        await query.answer("Access denied. This bot is private.", show_alert=True)
+        return
+
     data = query.data or ""
     parts = data.split(":")
     if len(parts) != 3:
@@ -347,6 +475,10 @@ async def callback_handler(client: Client, query: CallbackQuery) -> None:
             query.message,
             format_error("Link Error", "This selection session expired. Please resend the YouTube link."),
         )
+        return
+
+    if req.get("user_id") != user_id:
+        await query.answer("This menu belongs to another user.", show_alert=True)
         return
 
     if action == "mode" and value == "video":
@@ -392,10 +524,15 @@ async def callback_handler(client: Client, query: CallbackQuery) -> None:
         )
         return
 
-    # Process Audio or Video quality download
+    # Enforce per-user download rate limit & concurrency check
+    allowed, reason = check_download_rate_limit(user_id)
+    if not allowed:
+        await query.answer(reason[:190], show_alert=True)
+        return
+
     if action == "mode" and value == "audio":
         await query.answer("Starting audio extraction...")
-        await process_download(client, query.message, req, mode="audio", target_height=None)
+        await process_download(client, query.message, user_id, req, mode="audio", target_height=None)
     elif action == "qual":
         target_height = int(value)
         avail = req["available_heights"]
@@ -404,12 +541,13 @@ async def callback_handler(client: Client, query: CallbackQuery) -> None:
             await query.answer(f"{target_height}p is not available (max is {max_avail}p).", show_alert=True)
             return
         await query.answer(f"Starting {target_height}p download...")
-        await process_download(client, query.message, req, mode="video", target_height=target_height)
+        await process_download(client, query.message, user_id, req, mode="video", target_height=target_height)
 
 
 async def process_download(
     client: Client,
     status_msg: Message,
+    user_id: int,
     req: Dict[str, Any],
     mode: str,
     target_height: Optional[int],
@@ -417,134 +555,140 @@ async def process_download(
     url = req["url"]
     title = req["title"]
 
-    # Pre-check server disk space
-    free_mb = check_disk_space_mb()
-    if free_mb < 150:
-        await safe_edit(
-            status_msg,
-            format_error(
-                "Server Error (Low Disk Space)",
-                f"Only {free_mb:.1f} MB free on server disk. Please retry shortly.",
-                url,
-            ),
-        )
-        return
-
-    token = uuid.uuid4().hex[:12]
-    job_dir = DOWNLOAD_DIR / token
-    job_dir.mkdir(parents=True, exist_ok=True)
-    loop = asyncio.get_running_loop()
-
-    label = "Audio (MP3)" if mode == "audio" else f"Video ({target_height}p)"
-    await safe_edit(status_msg, f"⏳ **Initializing {label} download...**")
+    USER_ACTIVE_JOBS[user_id] += 1
+    record_download_attempt(user_id)
 
     try:
-        file_path = await asyncio.to_thread(
-            download_media_sync, url, mode, target_height, job_dir, loop, status_msg
-        )
-    except ValueError as ve:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        if str(ve).startswith("SIZE_ERROR:"):
-            await safe_edit(status_msg, format_error("Size Error", str(ve).replace("SIZE_ERROR: ", ""), url))
-        else:
-            await safe_edit(status_msg, format_error("Link / Format Error", str(ve), url))
-        return
-    except Exception as exc:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        cat, err_msg = classify_ytdlp_error(exc)
-        await safe_edit(status_msg, format_error(cat, err_msg, url))
-        return
-
-    file_size = file_path.stat().st_size
-    direct_url = (
-        f"{BASE_URL}/download/{token}"
-        if BASE_URL
-        else "Set BASE_URL env var on Render to enable direct links"
-    )
-    bot_link = f"https://t.me/{BOT_USERNAME}?start=file_{token}"
-
-    FILE_REGISTRY[token] = {
-        "path": file_path,
-        "dir": job_dir,
-        "filename": file_path.name,
-        "title": title,
-        "size": file_size,
-        "media_type": mode,
-        "tg_file_id": None,
-        "expires_at": time.time() + FILE_TTL_SECONDS,
-    }
-
-    # Check Telegram 2 GB limit
-    if file_size > TELEGRAM_MAX_BYTES:
-        await safe_edit(
-            status_msg,
-            format_error(
-                "Size Error (Telegram Limit)",
-                f"File is {human_size(file_size)}, which exceeds Telegram's 2 GB upload limit.",
-                url,
-            )
-            + f"\n\n🌐 **Direct Browser Download Link (valid {FILE_TTL_SECONDS // 60} mins):**\n{direct_url}",
-        )
-        return
-
-    # Upload to Telegram with live progress
-    last_upload_edit = [0.0]
-
-    async def upload_progress(current: int, total: int) -> None:
-        now = time.monotonic()
-        if now - last_upload_edit[0] >= 3.5 or current == total:
-            last_upload_edit[0] = now
-            pct = (current / total) * 100 if total else 0
+        # Pre-check server disk space
+        free_mb = check_disk_space_mb()
+        if free_mb < 150:
             await safe_edit(
                 status_msg,
-                f"📤 **Uploading {label} to Telegram...**\n"
-                f"Progress: `{pct:.1f}%` ({human_size(current)} / {human_size(total)})",
+                format_error(
+                    "Server Error (Low Disk Space)",
+                    f"Only {free_mb:.1f} MB free on server disk. Please retry shortly.",
+                    url,
+                ),
             )
+            return
 
-    await safe_edit(status_msg, f"📤 **Uploading {label} to Telegram...**")
+        token = secrets.token_urlsafe(16)
+        job_dir = DOWNLOAD_DIR / token
+        job_dir.mkdir(parents=True, exist_ok=True)
+        loop = asyncio.get_running_loop()
 
-    caption = (
-        f"✅ **{title}**\n"
-        f"🎞️ Format: `{label}` | 📦 Size: `{human_size(file_size)}`\n\n"
-        f"🤖 **Bot File Link:** {bot_link}\n"
-        f"🌐 **Direct Browser Link:** {direct_url}\n"
-        f"_(Direct link expires in {FILE_TTL_SECONDS // 60} minutes)_"
-    )
+        label = "Audio (MP3)" if mode == "audio" else f"Video ({target_height}p)"
+        await safe_edit(status_msg, f"⏳ **Initializing {label} download...**")
 
-    try:
-        if mode == "audio":
-            sent = await client.send_audio(
-                chat_id=status_msg.chat.id,
-                audio=str(file_path),
-                title=title,
-                duration=req.get("duration", 0),
-                caption=caption,
-                progress=upload_progress,
+        try:
+            file_path = await asyncio.to_thread(
+                download_media_sync, url, mode, target_height, job_dir, loop, status_msg
             )
-            FILE_REGISTRY[token]["tg_file_id"] = sent.audio.file_id
-        else:
-            sent = await client.send_video(
-                chat_id=status_msg.chat.id,
-                video=str(file_path),
-                duration=req.get("duration", 0),
-                supports_streaming=True,
-                caption=caption,
-                progress=upload_progress,
-            )
-            FILE_REGISTRY[token]["tg_file_id"] = sent.video.file_id
+        except ValueError as ve:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            if str(ve).startswith("SIZE_ERROR:"):
+                await safe_edit(status_msg, format_error("Size Error", str(ve).replace("SIZE_ERROR: ", ""), url))
+            else:
+                await safe_edit(status_msg, format_error("Link / Format Error", str(ve), url))
+            return
+        except Exception as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            cat, err_msg = classify_ytdlp_error(exc)
+            await safe_edit(status_msg, format_error(cat, err_msg, url))
+            return
 
-        await safe_edit(
-            status_msg,
-            f"✅ **Done!** Uploaded `{label}`.\n\n"
+        file_size = file_path.stat().st_size
+        direct_url = (
+            f"{BASE_URL}/download/{token}"
+            if BASE_URL
+            else "Set BASE_URL env var on Render to enable direct links"
+        )
+        bot_link = f"https://t.me/{BOT_USERNAME}?start=file_{token}"
+
+        FILE_REGISTRY[token] = {
+            "path": file_path,
+            "dir": job_dir,
+            "filename": file_path.name,
+            "title": title,
+            "size": file_size,
+            "media_type": mode,
+            "tg_file_id": None,
+            "expires_at": time.time() + FILE_TTL_SECONDS,
+        }
+
+        # Check Telegram 2 GB limit
+        if file_size > TELEGRAM_MAX_BYTES:
+            await safe_edit(
+                status_msg,
+                format_error(
+                    "Size Error (Telegram Limit)",
+                    f"File is {human_size(file_size)}, which exceeds Telegram's 2 GB upload limit.",
+                    url,
+                )
+                + f"\n\n🌐 **Direct Browser Download Link (valid {FILE_TTL_SECONDS // 60} mins):**\n{direct_url}",
+            )
+            return
+
+        # Upload to Telegram with live progress
+        last_upload_edit = [0.0]
+
+        async def upload_progress(current: int, total: int) -> None:
+            now = time.monotonic()
+            if now - last_upload_edit[0] >= 3.5 or current == total:
+                last_upload_edit[0] = now
+                pct = (current / total) * 100 if total else 0
+                await safe_edit(
+                    status_msg,
+                    f"📤 **Uploading {label} to Telegram...**\n"
+                    f"Progress: `{pct:.1f}%` ({human_size(current)} / {human_size(total)})",
+                )
+
+        await safe_edit(status_msg, f"📤 **Uploading {label} to Telegram...**")
+
+        caption = (
+            f"✅ **{title}**\n"
+            f"🎞️ Format: `{label}` | 📦 Size: `{human_size(file_size)}`\n\n"
             f"🤖 **Bot File Link:** {bot_link}\n"
-            f"🌐 **Direct Browser Link:** {direct_url}",
+            f"🌐 **Direct Browser Link:** {direct_url}\n"
+            f"_(Direct link expires in {FILE_TTL_SECONDS // 60} minutes)_"
         )
-    except Exception as exc:
-        await safe_edit(
-            status_msg,
-            format_error("Server / Telegram Upload Error", str(exc), url)
-            + f"\n\n🌐 **Direct Browser Download Link:**\n{direct_url}",
-        )
+
+        try:
+            if mode == "audio":
+                sent = await client.send_audio(
+                    chat_id=status_msg.chat.id,
+                    audio=str(file_path),
+                    title=title,
+                    duration=req.get("duration", 0),
+                    caption=caption,
+                    progress=upload_progress,
+                )
+                FILE_REGISTRY[token]["tg_file_id"] = sent.audio.file_id
+            else:
+                sent = await client.send_video(
+                    chat_id=status_msg.chat.id,
+                    video=str(file_path),
+                    duration=req.get("duration", 0),
+                    supports_streaming=True,
+                    caption=caption,
+                    progress=upload_progress,
+                )
+                FILE_REGISTRY[token]["tg_file_id"] = sent.video.file_id
+
+            await safe_edit(
+                status_msg,
+                f"✅ **Done!** Uploaded `{label}`.\n\n"
+                f"🤖 **Bot File Link:** {bot_link}\n"
+                f"🌐 **Direct Browser Link:** {direct_url}",
+            )
+        except Exception as exc:
+            await safe_edit(
+                status_msg,
+                format_error("Server / Telegram Upload Error", str(exc), url)
+                + f"\n\n🌐 **Direct Browser Download Link:**\n{direct_url}",
+            )
+    finally:
+        USER_ACTIVE_JOBS[user_id] = max(0, USER_ACTIVE_JOBS[user_id] - 1)
 
 
 # --- HTTP Server for Render Health Check & Direct Browser Downloads ---
@@ -562,7 +706,7 @@ async def direct_download_handler(request: web.Request) -> web.StreamResponse:
     if not file_path.exists():
         return web.Response(status=410, text="Error: File was already cleaned up from the server.")
 
-    safe_ascii = re.sub(r'[^A-Za-z0-9._-]', "_", record["filename"]) or "download"
+    safe_ascii = re.sub(r"[^A-Za-z0-9._-]", "_", record["filename"]) or "download"
     utf8_name = quote(record["filename"])
     headers = {
         "Content-Disposition": f'attachment; filename="{safe_ascii}"; filename*=UTF-8\'\'{utf8_name}'
@@ -587,6 +731,13 @@ async def cleanup_loop() -> None:
 async def main() -> None:
     global BOT_USERNAME
 
+    if not ALLOWED_USERS:
+        logger.warning(
+            "ALLOWED_USERS is empty! All users will be denied until you set ALLOWED_USERS in Render."
+        )
+    else:
+        logger.info("Allowlist active with %d authorized user(s).", len(ALLOWED_USERS))
+
     # 1. Start aiohttp web server (required by Render + serves direct download links)
     app = web.Application()
     app.router.add_get("/", health_handler)
@@ -607,8 +758,11 @@ async def main() -> None:
         bot_token=BOT_TOKEN,
         in_memory=True,
     )
+    bot.add_handler(MessageHandler(id_handler, filters.command("id") & filters.private))
     bot.add_handler(MessageHandler(start_handler, filters.command("start") & filters.private))
-    bot.add_handler(MessageHandler(link_handler, filters.text & filters.private & ~filters.command("start")))
+    bot.add_handler(
+        MessageHandler(link_handler, filters.text & filters.private & ~filters.command(["start", "id"]))
+    )
     bot.add_handler(CallbackQueryHandler(callback_handler))
 
     await bot.start()
