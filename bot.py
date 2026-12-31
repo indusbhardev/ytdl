@@ -37,7 +37,9 @@ API_HASH = os.environ["API_HASH"]
 BASE_URL = os.getenv("BASE_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 
-# Access Control: comma-separated Telegram numeric user IDs, e.g. "123456789,987654321"
+
+# Optional Access Control: leave empty for PUBLIC mode (anyone can use the bot).
+# Set comma-separated numeric Telegram user IDs (e.g. "5292115290,987654321") to restrict access.
 def parse_allowed_users(raw: str) -> Set[int]:
     ids: Set[int] = set()
     for part in (raw or "").split(","):
@@ -68,9 +70,11 @@ FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "1800"))  # 30 minutes
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-COOKIES_FILE = Path("cookies.txt")
+# Cookie file support: checks Render Secret File first, then YOUTUBE_COOKIES env var
+SECRET_COOKIES_FILE = Path("/etc/secrets/cookies.txt")
+LOCAL_COOKIES_FILE = Path("cookies.txt")
 if os.getenv("YOUTUBE_COOKIES"):
-    COOKIES_FILE.write_text(os.environ["YOUTUBE_COOKIES"], encoding="utf-8")
+    LOCAL_COOKIES_FILE.write_text(os.environ["YOUTUBE_COOKIES"], encoding="utf-8")
 
 # Matches youtube.com/watch?v=, m.youtube.com, shorts, youtu.be, www.youtu.be/...?si=...
 YOUTUBE_REGEX = re.compile(
@@ -101,8 +105,10 @@ BOT_USERNAME: str = ""
 
 # --- Access Control & Rate Limiting Helpers ---
 def is_authorized(user_id: Optional[int]) -> bool:
-    if user_id is None or not ALLOWED_USERS:
+    if user_id is None:
         return False
+    if not ALLOWED_USERS:
+        return True  # Public mode: anyone can use the bot
     return user_id in ALLOWED_USERS
 
 
@@ -110,7 +116,7 @@ def unauthorized_message(user_id: Optional[int]) -> str:
     id_line = f"\nYour Telegram User ID: `{user_id}`" if user_id is not None else ""
     return (
         "⛔ **Access Denied**\n"
-        "This is a private bot. Only approved user IDs listed in `ALLOWED_USERS` can use it."
+        "This bot is currently restricted to approved users."
         f"{id_line}"
     )
 
@@ -164,6 +170,14 @@ def record_download_attempt(user_id: int) -> None:
 
 
 # --- General Helpers ---
+def get_active_cookies_path() -> Optional[str]:
+    if SECRET_COOKIES_FILE.exists() and SECRET_COOKIES_FILE.stat().st_size > 0:
+        return str(SECRET_COOKIES_FILE)
+    if LOCAL_COOKIES_FILE.exists() and LOCAL_COOKIES_FILE.stat().st_size > 0:
+        return str(LOCAL_COOKIES_FILE)
+    return None
+
+
 def extract_youtube_url(text: str) -> Optional[str]:
     match = YOUTUBE_REGEX.search(text or "")
     if not match:
@@ -198,7 +212,7 @@ def classify_ytdlp_error(err: Exception) -> Tuple[str, str]:
     if any(k in lower for k in ("sign in to confirm", "bot", "cookies", "429", "too many requests")):
         return (
             "Server Error (YouTube Verification)",
-            "YouTube blocked this datacenter IP. Add YOUTUBE_COOKIES in Render environment variables. "
+            "YouTube blocked this datacenter IP. Add YOUTUBE_COOKIES or a Render Secret File (/etc/secrets/cookies.txt). "
             f"Raw: {raw[:220]}",
         )
     if any(k in lower for k in ("no space left", "memory", "ffmpeg", "postprocessing")):
@@ -213,8 +227,9 @@ def base_ydl_opts() -> Dict[str, Any]:
         "noplaylist": True,
         "socket_timeout": 30,
     }
-    if COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
-        opts["cookiefile"] = str(COOKIES_FILE)
+    cookie_path = get_active_cookies_path()
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
     return opts
 
 
@@ -342,7 +357,10 @@ def download_media_sync(
 # --- Telegram Handlers ---
 async def id_handler(client: Client, message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
-    status = "Approved" if is_authorized(user_id) else "Not in ALLOWED_USERS"
+    if not ALLOWED_USERS:
+        status = "Public Mode (Open to everyone)"
+    else:
+        status = "Approved" if is_authorized(user_id) else "Not in ALLOWED_USERS"
     await message.reply_text(
         f"🆔 **Your Telegram User ID:** `{user_id}`\n"
         f"**Access Status:** `{status}`"
@@ -389,7 +407,7 @@ async def start_handler(client: Client, message: Message) -> None:
         return
 
     await message.reply_text(
-        "👋 **YouTube Downloader Bot (Private Mode)**\n\n"
+        "👋 **YouTube Downloader Bot**\n\n"
         "Send any YouTube link (`youtube.com/watch?v=...`, `youtu.be/...`, `www.youtu.be/...?si=...`, or Shorts) "
         "to choose **Audio (MP3)** or **Video (144p–4K)**.\n\n"
         f"⏱️ Limit: `{RATE_LIMIT_MAX_REQUESTS}` downloads per `{RATE_LIMIT_WINDOW_SECONDS // 60}` min "
@@ -458,7 +476,7 @@ async def callback_handler(client: Client, query: CallbackQuery) -> None:
     user_id = query.from_user.id if query.from_user else None
     if not is_authorized(user_id):
         logger.warning("Blocked unauthorized callback from user_id=%s", user_id)
-        await query.answer("Access denied. This bot is private.", show_alert=True)
+        await query.answer("Access denied. This bot is restricted.", show_alert=True)
         return
 
     data = query.data or ""
@@ -732,9 +750,7 @@ async def main() -> None:
     global BOT_USERNAME
 
     if not ALLOWED_USERS:
-        logger.warning(
-            "ALLOWED_USERS is empty! All users will be denied until you set ALLOWED_USERS in Render."
-        )
+        logger.info("ALLOWED_USERS is empty: running in PUBLIC mode (anyone can use the bot).")
     else:
         logger.info("Allowlist active with %d authorized user(s).", len(ALLOWED_USERS))
 
