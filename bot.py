@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import random
 import re
 import secrets
 import shutil
@@ -9,7 +10,7 @@ import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import yt_dlp
 from aiohttp import web
@@ -38,8 +39,38 @@ BASE_URL = os.getenv("BASE_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/
 PORT = int(os.getenv("PORT", "10000"))
 
 
-# Optional Access Control: leave empty for PUBLIC mode (anyone can use the bot).
-# Set comma-separated numeric Telegram user IDs (e.g. "5292115290,987654321") to restrict access.
+# Proxy Config (Option B: Residential Proxy, no Google cookies needed)
+# Supports a single rotating gateway via PROXY_URL, or multiple comma-separated proxies via PROXY_URLS.
+# Formats: http://user:pass@host:port  or  socks5://user:pass@host:port
+def parse_proxies() -> List[str]:
+    proxies: List[str] = []
+    single = os.getenv("PROXY_URL", "").strip()
+    if single:
+        proxies.append(single)
+    multi = os.getenv("PROXY_URLS", "").strip()
+    if multi:
+        for item in multi.split(","):
+            cleaned = item.strip()
+            if cleaned and cleaned not in proxies:
+                proxies.append(cleaned)
+    return proxies
+
+
+def mask_proxy_url(proxy_url: str) -> str:
+    try:
+        parsed = urlsplit(proxy_url)
+        host = parsed.hostname or "unknown-host"
+        port = f":{parsed.port}" if parsed.port else ""
+        auth = "***@" if parsed.username or parsed.password else ""
+        return f"{parsed.scheme}://{auth}{host}{port}"
+    except Exception:
+        return "configured-proxy"
+
+
+PROXY_URLS: List[str] = parse_proxies()
+
+
+# Optional Access Control: leave ALLOWED_USERS empty for PUBLIC mode (anyone can use the bot).
 def parse_allowed_users(raw: str) -> Set[int]:
     ids: Set[int] = set()
     for part in (raw or "").split(","):
@@ -69,12 +100,6 @@ FILE_TTL_SECONDS = int(os.getenv("FILE_TTL_SECONDS", "1800"))  # 30 minutes
 
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-
-# Cookie file support: checks Render Secret File first, then YOUTUBE_COOKIES env var
-SECRET_COOKIES_FILE = Path("/etc/secrets/cookies.txt")
-LOCAL_COOKIES_FILE = Path("cookies.txt")
-if os.getenv("YOUTUBE_COOKIES"):
-    LOCAL_COOKIES_FILE.write_text(os.environ["YOUTUBE_COOKIES"], encoding="utf-8")
 
 # Matches youtube.com/watch?v=, m.youtube.com, shorts, youtu.be, www.youtu.be/...?si=...
 YOUTUBE_REGEX = re.compile(
@@ -140,7 +165,6 @@ def check_link_cooldown(user_id: int) -> Optional[int]:
 
 
 def check_download_rate_limit(user_id: int) -> Tuple[bool, str]:
-    # 1. Check active concurrent downloads
     if USER_ACTIVE_JOBS[user_id] >= MAX_CONCURRENT_JOBS:
         return (
             False,
@@ -148,7 +172,6 @@ def check_download_rate_limit(user_id: int) -> Tuple[bool, str]:
             "Wait for it to finish before starting another.",
         )
 
-    # 2. Check sliding window quota
     now = time.monotonic()
     timestamps = USER_DOWNLOAD_TIMESTAMPS[user_id]
     while timestamps and (now - timestamps[0]) >= RATE_LIMIT_WINDOW_SECONDS:
@@ -169,13 +192,11 @@ def record_download_attempt(user_id: int) -> None:
     USER_DOWNLOAD_TIMESTAMPS[user_id].append(time.monotonic())
 
 
-# --- General Helpers ---
-def get_active_cookies_path() -> Optional[str]:
-    if SECRET_COOKIES_FILE.exists() and SECRET_COOKIES_FILE.stat().st_size > 0:
-        return str(SECRET_COOKIES_FILE)
-    if LOCAL_COOKIES_FILE.exists() and LOCAL_COOKIES_FILE.stat().st_size > 0:
-        return str(LOCAL_COOKIES_FILE)
-    return None
+# --- General & Proxy Helpers ---
+def pick_proxy() -> Optional[str]:
+    if not PROXY_URLS:
+        return None
+    return random.choice(PROXY_URLS)
 
 
 def extract_youtube_url(text: str) -> Optional[str]:
@@ -204,32 +225,67 @@ def format_error(category: str, message: str, link: str = "") -> str:
     return "\n".join(lines)
 
 
+def sanitize_error_text(raw: str) -> str:
+    """Strip any accidental proxy credentials from error output before showing to users."""
+    return re.sub(r"(https?|socks5h?|socks4a?)://[^/\s@]+@", r"\1://***@", raw)
+
+
 def classify_ytdlp_error(err: Exception) -> Tuple[str, str]:
-    raw = str(err).strip()
+    raw = sanitize_error_text(str(err).strip())
     lower = raw.lower()
-    if any(k in lower for k in ("private video", "unavailable", "removed", "copyright", "age", "not a valid url")):
-        return "Link Error", raw
-    if any(k in lower for k in ("sign in to confirm", "bot", "cookies", "429", "too many requests")):
+
+    if any(
+        k in lower
+        for k in (
+            "proxy",
+            "407",
+            "tunnel connection failed",
+            "socks",
+            "cannot connect to proxy",
+            "connection refused",
+            "timed out",
+        )
+    ):
         return (
-            "Server Error (YouTube Verification)",
-            "YouTube blocked this datacenter IP. Add YOUTUBE_COOKIES or a Render Secret File (/etc/secrets/cookies.txt). "
+            "Server Error (Proxy Connection Failed)",
+            "Could not connect through PROXY_URL. Verify host, port, username, password, and active bandwidth. "
             f"Raw: {raw[:220]}",
         )
+
+    if any(k in lower for k in ("private video", "unavailable", "removed", "copyright", "age", "not a valid url")):
+        return "Link Error", raw[:300]
+
+    if any(k in lower for k in ("sign in to confirm", "bot", "cookies", "429", "too many requests")):
+        if not PROXY_URLS:
+            return (
+                "Server Error (YouTube Verification)",
+                "PROXY_URL is not set. Render's datacenter IP is blocked by YouTube. "
+                "Add a residential PROXY_URL in Render Environment Variables.",
+            )
+        return (
+            "Server Error (Proxy IP Flagged by YouTube)",
+            "YouTube challenged the current proxy IP. Make sure you are using a rotating residential proxy "
+            f"(not a datacenter proxy) and retry. Raw: {raw[:200]}",
+        )
+
     if any(k in lower for k in ("no space left", "memory", "ffmpeg", "postprocessing")):
         return "Server Error", raw[:300]
+
     return "Download / Server Error", raw[:300]
 
 
-def base_ydl_opts() -> Dict[str, Any]:
+def base_ydl_opts(proxy: Optional[str] = None) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
+        "retries": 3,
+        "fragment_retries": 3,
     }
-    cookie_path = get_active_cookies_path()
-    if cookie_path:
-        opts["cookiefile"] = cookie_path
+    selected_proxy = proxy or pick_proxy()
+    if selected_proxy:
+        opts["proxy"] = selected_proxy
     return opts
 
 
@@ -254,7 +310,8 @@ def check_disk_space_mb() -> float:
 
 
 def fetch_video_metadata(url: str) -> Dict[str, Any]:
-    opts = base_ydl_opts()
+    proxy = pick_proxy()
+    opts = base_ydl_opts(proxy=proxy)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         available_heights = sorted(
@@ -318,7 +375,8 @@ def download_media_sync(
             label = "Extracting MP3 audio..." if mode == "audio" else "Merging final MP4 file..."
             emit_status(f"⚙️ **{label}**", force=True)
 
-    opts = base_ydl_opts()
+    proxy = pick_proxy()
+    opts = base_ydl_opts(proxy=proxy)
     opts.update(
         {
             "outtmpl": str(job_dir / "%(title).80B.%(ext)s"),
@@ -435,7 +493,6 @@ async def link_handler(client: Client, message: Message) -> None:
             )
         return
 
-    # Short cooldown to prevent metadata lookup spam
     cooldown_wait = check_link_cooldown(user_id)
     if cooldown_wait is not None:
         await message.reply_text(
@@ -447,6 +504,7 @@ async def link_handler(client: Client, message: Message) -> None:
     try:
         meta = await asyncio.to_thread(fetch_video_metadata, url)
     except Exception as exc:
+        logger.error("Metadata fetch failed for %s: %s", url, sanitize_error_text(str(exc)))
         cat, err_msg = classify_ytdlp_error(exc)
         await safe_edit(status, format_error(cat, err_msg, url))
         return
@@ -542,7 +600,6 @@ async def callback_handler(client: Client, query: CallbackQuery) -> None:
         )
         return
 
-    # Enforce per-user download rate limit & concurrency check
     allowed, reason = check_download_rate_limit(user_id)
     if not allowed:
         await query.answer(reason[:190], show_alert=True)
@@ -577,7 +634,6 @@ async def process_download(
     record_download_attempt(user_id)
 
     try:
-        # Pre-check server disk space
         free_mb = check_disk_space_mb()
         if free_mb < 150:
             await safe_edit(
@@ -611,6 +667,7 @@ async def process_download(
             return
         except Exception as exc:
             shutil.rmtree(job_dir, ignore_errors=True)
+            logger.error("Download failed for %s: %s", url, sanitize_error_text(str(exc)))
             cat, err_msg = classify_ytdlp_error(exc)
             await safe_edit(status_msg, format_error(cat, err_msg, url))
             return
@@ -634,7 +691,6 @@ async def process_download(
             "expires_at": time.time() + FILE_TTL_SECONDS,
         }
 
-        # Check Telegram 2 GB limit
         if file_size > TELEGRAM_MAX_BYTES:
             await safe_edit(
                 status_msg,
@@ -647,7 +703,6 @@ async def process_download(
             )
             return
 
-        # Upload to Telegram with live progress
         last_upload_edit = [0.0]
 
         async def upload_progress(current: int, total: int) -> None:
@@ -700,6 +755,7 @@ async def process_download(
                 f"🌐 **Direct Browser Link:** {direct_url}",
             )
         except Exception as exc:
+            logger.error("Telegram upload failed for %s: %s", url, exc)
             await safe_edit(
                 status_msg,
                 format_error("Server / Telegram Upload Error", str(exc), url)
@@ -711,7 +767,15 @@ async def process_download(
 
 # --- HTTP Server for Render Health Check & Direct Browser Downloads ---
 async def health_handler(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "bot": f"@{BOT_USERNAME}"})
+    return web.json_response(
+        {
+            "status": "ok",
+            "bot": f"@{BOT_USERNAME}",
+            "proxy_configured": bool(PROXY_URLS),
+            "proxy_count": len(PROXY_URLS),
+            "public_mode": not bool(ALLOWED_USERS),
+        }
+    )
 
 
 async def direct_download_handler(request: web.Request) -> web.StreamResponse:
@@ -736,10 +800,8 @@ async def cleanup_loop() -> None:
     while True:
         await asyncio.sleep(300)
         now = time.time()
-        # Clean expired pending link sessions
         for rid in [k for k, v in PENDING_REQUESTS.items() if now - v["created_at"] > 1800]:
             PENDING_REQUESTS.pop(rid, None)
-        # Clean expired local files (keep tg_file_id so bot links still work)
         for token, rec in list(FILE_REGISTRY.items()):
             if now > rec["expires_at"] and rec["dir"].exists():
                 shutil.rmtree(rec["dir"], ignore_errors=True)
@@ -753,6 +815,12 @@ async def main() -> None:
         logger.info("ALLOWED_USERS is empty: running in PUBLIC mode (anyone can use the bot).")
     else:
         logger.info("Allowlist active with %d authorized user(s).", len(ALLOWED_USERS))
+
+    if PROXY_URLS:
+        masked = ", ".join(mask_proxy_url(p) for p in PROXY_URLS)
+        logger.info("Proxy mode active (%d endpoint(s)): %s", len(PROXY_URLS), masked)
+    else:
+        logger.warning("PROXY_URL is not set! YouTube will likely block Render's datacenter IP.")
 
     # 1. Start aiohttp web server (required by Render + serves direct download links)
     app = web.Application()
